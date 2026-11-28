@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+# SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "sentin8-console-auth"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+description = "Sentin8:Console:Auth - forward-auth front that signs the pgAdmin console in with a platform identity."
+
+[[bin]]
+name = "sentin8-console-auth"
+path = "src/main.rs"
+
+[lib]
+name = "sentin8_console_auth"
+path = "src/lib.rs"
+
+[dependencies]
+# THE SDK pin - carries the shared FAPI relying-party client this front uses.
+sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.0" }
+
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["trace"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+dotenvy = "0.15"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1"
+anyhow = "1"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+percent-encoding = "2"
+
+[patch."https://github.com/Sentin8/sentin8-sdk"]
+sentin8 = { path = "../sentin8-sdk/facade" }
+sentin8-middleware = { path = "../sentin8-sdk/core/middleware" }
+sentin8-config = { path = "../sentin8-sdk/core/config" }
+sentin8-registration = { path = "../sentin8-sdk/core/registration" }
+sentin8-m2m = { path = "../sentin8-sdk/identity/m2m" }
+sentin8-workload-registry = { path = "../sentin8-sdk/identity/workload-registry" }
+sentin8-tls = { path = "../sentin8-sdk/tls/tls" }
+sentin8-tls-contracts = { path = "../sentin8-sdk/tls/contracts" }
+sentin8-auth-client = { path = "../sentin8-sdk/identity/auth-client" }
+sentin8-shield = { path = "../sentin8-sdk/shield/shield" }
+sentin8-bus-client = { path = "../sentin8-sdk/bus/client" }
+sentin8-bus-contracts = { path = "../sentin8-sdk/bus/contracts" }
+sentin8-outbox = { path = "../sentin8-sdk/bus/outbox" }
