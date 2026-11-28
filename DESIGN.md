@@ -296,10 +296,34 @@ The `/login` leg also proved that the PAR mandate needs no exemption: the
 front's client is public + `sender_constrain=dpop`, and auth issued a
 `request_uri` without complaint.
 
-## 11. Open Questions
+## 11. Operator promotion (automatic)
+
+pgAdmin's webserver source auto-creates a row as `User` (`role: 2`), which
+cannot manage the server: the browser lands on `/browser/` and is bounced
+to the login page. Promotion to `Administrator` is a separate write, and
+pgAdmin ships the supported surface for it:
+
+```
+setup.py add-external-user <email> --auth-source webserver --admin
+```
+
+That command is an idempotent UPSERT, not create-only: on an existing row it
+still applies `--admin` while printing `User already exists`. The message
+reads like a no-op when it is not, which is worth knowing before assuming
+promotion failed.
+
+`make infra-pgadmin` runs the promotion AFTER the console starts (the user
+row does not exist before the first sign-in, and the command targets the
+running container's SQLite volume). The email comes from
+`CONSOLE_AUTH_ADMIN_EMAIL` in the tree-root `.env`, defaulting to the
+seeded platform admin `a@m.n`. The step is best-effort: a failure prints a
+warning and the console still works, just without server-manage rights on
+that account. Operators other than the configured one are promoted by
+running the same command by hand.
+
+## 12. Open Questions
 
 - Whether `/logout` should also terminate the pgAdmin session.
 - Whether a second console (or a second front) should share the cookie key.
-- Operator promotion is a manual step today
-  (`setup.py add-external-user --auth-source webserver --admin`); the
-  auto-created row lands as `User`, which cannot manage the server.
+- Whether more than one operator should be auto-promoted (today it is one
+  configured email; a list would need a small seed change).
