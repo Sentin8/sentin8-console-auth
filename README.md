@@ -6,6 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Sentin8:Console:Auth - forward-auth front for the pgAdmin console
 
+**Website: [sentin8.dev](https://sentin8.dev/)** - the platform overview, the security model, and every service reference.
+
 ## 1. Summary
 
 A small local front that performs a full OpenID Connect authorization-code
