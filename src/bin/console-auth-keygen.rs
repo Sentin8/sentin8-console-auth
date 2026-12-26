@@ -5,7 +5,7 @@
 //! Generate the DPoP private key for the console front.
 //!
 //! Emits the PKCS#8 PEM on stdout so the seed script can redirect it into
-//! `.run/console-auth/dpop.pem`. Kept as a tiny separate bin rather than a
+//! `{state_dir}/console-auth/dpop.pem`. Kept as a tiny separate bin rather than a
 //! mode of the main binary: the key is generated once at seed time and never
 //! by the serving process (DESIGN §3).
 

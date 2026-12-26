@@ -5,7 +5,7 @@
 # ── Console sign-in material + client registration ────────────────────────
 #
 # Renders everything the forward-auth front and pgAdmin need to talk to each
-# other and to Sentin8:Auth, into `{tree}/.run/console-auth/`:
+# other and to Sentin8:Auth, into `{state_dir}/console-auth/`:
 #
 #   dpop.pem          the front's DPoP private key (ES256)
 #   cookie.key        the HMAC key for the session and pending cookies
@@ -57,7 +57,8 @@ AUTH_BASE="https://auth.ops.sys.${DOMAIN}"
 
 say() { printf '[console-auth] %s\n' "$*"; }
 
-OUT_DIR="${SENTIN8_RUN_DIR:-$TREE_ROOT/.run}/console-auth"
+STATE_HOME="${SENTIN8_STATE_DIR:-$HOME/.sentin8}"
+OUT_DIR="$STATE_HOME/console-auth"
 mkdir -p "$OUT_DIR"
 umask 077
 

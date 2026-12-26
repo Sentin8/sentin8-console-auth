@@ -5,7 +5,7 @@
 //! Runtime configuration.
 //!
 //! Every value derives from the operator's environment or the generated
-//! runtime material under `.run/console-auth/`. There is no domain literal
+//! runtime material under `{state_dir}/console-auth/`. There is no domain literal
 //! anywhere: the auth host is built from `SENTIN8_DOMAIN` exactly as the
 //! rest of the fleet builds it (DESIGN §5).
 
@@ -70,14 +70,12 @@ impl Config {
         )?;
         // `CONSOLE_AUTH_MATERIAL` names the directory holding the generated
         // key/secret/cookie files. In the container it is the bind mount
-        // itself; on the host it is the `.run/console-auth` directory. Kept
+        // itself; on the host it is `{state_dir}/console-auth`. Kept
         // explicit so the container never has to guess a nested layout.
         let material = var("CONSOLE_AUTH_MATERIAL")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let run_dir =
-                    var("SENTIN8_RUN_DIR").unwrap_or_else(|| ".run".to_string());
-                PathBuf::from(run_dir).join("console-auth")
+                PathBuf::from(sentin8::config::state_dir()).join("console-auth")
             });
 
         let listen_port = var("CONSOLE_AUTH_PORT")

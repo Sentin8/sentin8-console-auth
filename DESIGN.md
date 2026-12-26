@@ -126,12 +126,12 @@ No database. The only durable state is:
 | Artifact | Location | Lifetime | Contents |
 |---|---|---|---|
 | Session cookie | browser | 8h | `email`, `issued_at`, HMAC |
-| DPoP key | `.run/console-auth/dpop.pem` | tree | PKCS#8 private key |
-| Cookie key | `.run/console-auth/cookie.key` | tree | HMAC key |
-| pgAdmin shared secret | `.run/console-auth/pgadmin.secret` | tree | shared secret |
+| DPoP key | `{state_dir}/console-auth/dpop.pem` | state | PKCS#8 private key |
+| Cookie key | `{state_dir}/console-auth/cookie.key` | state | HMAC key |
+| pgAdmin shared secret | `{state_dir}/console-auth/pgadmin.secret` | state | shared secret |
 
 All three files are generated on first run, mode 0600, under the gitignored
-`.run/` tree. Nothing is committed.
+state home (`~/.sentin8` by default). Nothing is committed.
 
 ### Session state
 
