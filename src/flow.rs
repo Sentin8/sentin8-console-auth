@@ -54,8 +54,15 @@ pub fn build_client(cfg: &Config) -> Result<sentin8::auth::fapi::Client> {
 pub async fn begin(client: &sentin8::auth::fapi::Client, cfg: &Config) -> Result<(String, PendingFlow)> {
     let pkce_verifier = sentin8::auth::fapi::Client::generate_pkce_verifier();
     let state = random_state();
+    // request the platform-admin scope so Auth issues a token that
+    // carries it for a platform administrator.
+    let scopes = if cfg.scopes.split_whitespace().any(|s| s == "sys:admin") {
+        cfg.scopes.clone()
+    } else {
+        format!("{} sys:admin", cfg.scopes.trim())
+    };
     let url = client
-        .authorize_url(&pkce_verifier, &cfg.scopes, &state)
+        .authorize_url(&pkce_verifier, &scopes, &state)
         .await
         .map_err(|e| anyhow!("authorize_url: {e:?}"))?;
     Ok((
@@ -88,6 +95,11 @@ pub async fn complete(
         .exchange_code(code, &flow.pkce_verifier, Some(&cfg.issuer_url))
         .await
         .map_err(|e| anyhow!("token exchange: {e}"))?;
+
+    // the console admits platform operators only - the issued token
+    // must carry the platform-admin scope.
+    crate::identity::assert_platform_admin(tokens.scope.as_deref())
+        .map_err(|e| anyhow!("{e}"))?;
 
     let info: sentin8::auth::fapi::UserInfoResponse = client
         .user_info(&tokens.access_token)

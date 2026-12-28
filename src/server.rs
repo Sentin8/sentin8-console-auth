@@ -87,7 +87,9 @@ async fn login(State(st): State<Arc<AppState>>) -> Response {
             ("location", url),
             (
                 "set-cookie",
-                format!("{PENDING_COOKIE}={pending_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"),
+                format!(
+                    "{PENDING_COOKIE}={pending_val}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"
+                ),
             ),
         ],
     )
@@ -146,7 +148,7 @@ async fn callback(
             (
                 "set-cookie",
                 format!(
-                    "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                    "{SESSION_COOKIE}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
                     st.cfg.session_ttl_secs
                 ),
             ),

@@ -177,7 +177,9 @@ flowchart LR
 - **Authentication.** The front is a relying party. It obtains tokens from
   Sentin8:Auth with PAR + PKCE + DPoP, validates the authorization
   response `iss`, and reads the identity from the userinfo endpoint. It
-  never mints a token.
+  never mints a token. The console admits platform operators only:
+  the token must carry the `sys:admin` scope, the userinfo email must be
+  present and `email_verified`, and the session cookies are `Secure`.
 - **Tenant resolution.** Every URL derives from `SENTIN8_DOMAIN` in the
   tree-root `.env`; the front derives the auth host exactly as the rest of
   the fleet does.

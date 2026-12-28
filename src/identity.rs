@@ -22,14 +22,32 @@ pub struct UserInfo {
 
 /// Extract the identity from a userinfo response.
 ///
-/// An operator without an email cannot be asserted: the console's identity
-/// is its user name, so a missing claim is a denial, never a fallback to
-/// `sub` or a synthetic value.
+/// the operator's email must be present AND marked verified by the
+/// issuer; an unverified claim is a denial, never a fallback.
 pub fn assert_email(info: &UserInfo) -> Result<String, &'static str> {
     match info.email.as_deref().map(str::trim) {
-        Some(e) if !e.is_empty() => Ok(e.to_string()),
+        Some(e) if !e.is_empty() => {
+            if info.email_verified != Some(true) {
+                return Err("the userinfo email claim is not verified");
+            }
+            Ok(e.to_string())
+        }
         _ => Err("the userinfo response carries no email claim"),
     }
+}
+
+/// the console admits platform operators only. The access token's
+/// `scope` claim must carry the platform-admin scope (`sys:admin`), the same
+/// permission `has_scope("sys:admin")` every platform admin surface checks.
+pub fn assert_platform_admin(scopes: Option<&str>) -> Result<(), &'static str> {
+    let has_admin = scopes
+        .unwrap_or("")
+        .split_whitespace()
+        .any(|s| s == "sys:admin");
+    if !has_admin {
+        return Err("the signed-in identity is not a platform administrator (missing sys:admin scope)");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -58,8 +76,27 @@ mod tests {
     fn denies_a_blank_email() {
         let u = UserInfo {
             email: Some("   ".into()),
-            email_verified: None,
+            email_verified: Some(true),
         };
         assert!(assert_email(&u).is_err());
+    }
+
+    #[test]
+    fn denies_an_unverified_email() {
+        for verified in [None, Some(false)] {
+            let u = UserInfo {
+                email: Some("op@example.com".into()),
+                email_verified: verified,
+            };
+            assert!(assert_email(&u).is_err(), "{verified:?} must be denied");
+        }
+    }
+
+    #[test]
+    fn admits_a_platform_admin_and_denies_others() {
+        assert!(assert_platform_admin(Some("openid sys:admin email")).is_ok());
+        assert!(assert_platform_admin(Some("openid sys:stat:read")).is_err());
+        assert!(assert_platform_admin(Some("sys:administer")).is_err());
+        assert!(assert_platform_admin(None).is_err());
     }
 }
