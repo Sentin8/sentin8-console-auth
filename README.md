@@ -11,11 +11,12 @@ SPDX-License-Identifier: Apache-2.0
 ## 1. Summary
 
 A small local front that performs a full OpenID Connect authorization-code
-round trip against Sentin8:Auth and hands the resulting identity to
-pgAdmin through the webserver authentication source pgAdmin ships for
-exactly this shape. pgAdmin therefore holds no OIDC client at all: it
-trusts a header from a peer it validates, and the whole FAPI 2.0 handshake
-lives in a component built for it.
+round trip against Sentin8:Auth, opens the pgAdmin session through the
+webserver authentication source pgAdmin ships for exactly this shape, and
+proxies the console behind a signed session cookie. pgAdmin therefore
+holds no OIDC client at all: it trusts a header and session from a peer it
+validates, and the whole FAPI 2.0 handshake lives in a component built for
+it.
 
 ## 2. Motivation
 
@@ -68,8 +69,14 @@ graph TD
     F2 -->|"8 userinfo"| A4
     F2 -->|"9 set cookie"| S
     B -->|"10 GET / (cookie)"| F3
-    F3 -->|"11 REMOTE_USER + shared secret"| P
+    F3 -->|"11 POST /authenticate/login, then Remote-User + secret + pga4_session"| P
 ```
+
+The webserver source authenticates only through `POST /authenticate/login`
+(assertion headers on an ordinary request leave it anonymous). The front
+runs that handshake once at callback, keeps the returned `pga4_session`
+sealed inside its own HMAC cookie, and forwards it on every proxied
+request - the browser never sees the pgAdmin session id.
 
 The browser only ever talks to the front. pgAdmin is reachable only from
 the front, so the header it trusts cannot be forged by a client.
@@ -105,13 +112,21 @@ the front, so the header it trusts cannot be forged by a client.
   the platform already owns a client that satisfies it.
 - **Rejected: pgAdmin's built-in login.** `PGADMIN_DEFAULT_EMAIL` /
   `PGADMIN_DEFAULT_PASSWORD` would work, but it reintroduces the static
-  console password this design removed by intent.
+  console password this design removed by intent. A generated
+  `bootstrap-password` file satisfies only pgAdmin's first-boot check; its
+  `internal` auth source is not in `AUTHENTICATION_SOURCES` and cannot
+  sign anyone in.
 
 ## 6. Internal Implementation & Invariants
 
 - The identity asserted to pgAdmin is the `email` claim of a token the
   front obtained from Sentin8:Auth. The front never invents an identity,
   never elevates one, and never caches a token past its expiry.
+- The pgAdmin session id (`pga4_session`) lives only inside the front's
+  signed cookie; the browser never receives it, and an upstream `Set-Cookie`
+  for it is stripped.
+- On an expired pgAdmin session (`401` or redirect to `/login`) the front
+  re-runs the handshake once and replays the request.
 - The shared secret travels in `X-Pgadmin-Webserver-Secret`; pgAdmin
   compares it with `hmac.compare_digest`, and also checks the peer address
   against `WEBSERVER_TRUSTED_PROXIES`. Both checks stay enabled.
@@ -123,6 +138,6 @@ the front, so the header it trusts cannot be forged by a client.
 ## 7. Unresolved Questions / Future Designs
 
 - Whether operators should also be granted pgAdmin *server* access beyond
-  what `servers.json` pre-registers.
-- Whether the front should expose a `/logout` that clears both the cookie
-  and pgAdmin's session.
+  what `servers.json` pre-registers (the entry is a per-operator row, so
+  only the preloaded operator sees it).
+- Whether `/logout` should also terminate the pgAdmin session.

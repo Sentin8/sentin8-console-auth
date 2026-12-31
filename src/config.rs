@@ -14,8 +14,8 @@ use std::path::PathBuf;
 
 /// Default loopback port the front listens on.
 const DEFAULT_LISTEN_PORT: u16 = 5051;
-/// Default pgAdmin upstream (loopback, the console's own published port).
-const DEFAULT_UPSTREAM_PORT: u16 = 5050;
+/// Default pgAdmin upstream, by compose service name.
+const DEFAULT_UPSTREAM_URL: &str = "http://pgadmin:80";
 
 /// Everything the front needs to run.
 ///
@@ -87,9 +87,10 @@ impl Config {
         // pgAdmin auth host made). The compose `ports:` entry still pins the
         // published side to host loopback, so the console is never exposed.
         let listen_host = var("CONSOLE_AUTH_BIND").unwrap_or_else(|| "0.0.0.0".to_string());
-        let upstream_port = var("PGADMIN_PORT")
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(DEFAULT_UPSTREAM_PORT);
+        // The upstream is a full URL, never a port on this process's own
+        // loopback: inside the container `127.0.0.1` is the front itself.
+        let upstream_url = var("CONSOLE_AUTH_UPSTREAM")
+            .unwrap_or_else(|| DEFAULT_UPSTREAM_URL.to_string());
 
         let client_id = var("CONSOLE_AUTH_CLIENT_ID")
             .context("CONSOLE_AUTH_CLIENT_ID is unset - run the seed first")?;
@@ -107,7 +108,7 @@ impl Config {
             redirect_uri: format!("http://127.0.0.1:{listen_port}/callback"),
             scopes: "openid email profile".to_string(),
             dpop_key_path: material.join("dpop.pem"),
-            upstream_url: format!("http://127.0.0.1:{upstream_port}"),
+            upstream_url,
             // pgAdmin reads the identity header through Werkzeug, which
             // normalizes a header name to Title-Case with hyphens. Sending
             // the literal `REMOTE_USER` therefore never matches the lookup -

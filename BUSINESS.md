@@ -27,6 +27,7 @@ SPDX-License-Identifier: Apache-2.0
 |---|---|
 | Platform sign-in for the console | One identity, one set of credentials across every operator surface |
 | Session persistence | A signed-in operator stays signed in for a working session |
+| Seamless console access | The operator lands in the database console without a second login |
 | Uniform posture | The console rides the same security profile as the rest of the fleet |
 | Loopback-only exposure | The console is never reachable from the network |
 | No static console credential | There is no console password to leak, share or rotate |
@@ -60,7 +61,9 @@ Sentin8:Auth as the audit trail.
 ## 5. Business Rules & Invariants
 
 1. The console identity is always an identity Sentin8:Auth vouched for.
-2. No console password exists, in any configuration.
+2. No console password can sign in, in any configuration. The bootstrap
+   credential pgAdmin requires at first boot is unreachable (its auth
+   source is disabled).
 3. The console never relaxes the fleet's security posture.
 4. The console is unreachable except from the local machine.
 5. An unauthenticated request never reaches the console application.
@@ -94,10 +97,12 @@ Sentin8:Auth as the audit trail.
    the database list without a second credential.
 2. A request without a session is redirected to sign-in, never proxied.
 3. A request to the console's port from another machine fails.
-4. No plaintext console password exists anywhere in the tree.
+4. No usable console password exists anywhere in the tree.
 5. The fleet's security profile is unchanged; no client is exempted.
 6. The identity asserted to the console matches the operator's platform
    email.
+7. The pre-registered database server is visible to the signed-in operator
+   without any extra grant.
 
 ## 10. Open Business Questions
 

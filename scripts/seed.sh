@@ -10,7 +10,13 @@
 #   dpop.pem          the front's DPoP private key (ES256)
 #   cookie.key        the HMAC key for the session and pending cookies
 #   pgadmin.secret    the shared secret pgAdmin compares
+#   bootstrap-password  image first-boot credential (auth_source=internal,
+#                     not in AUTHENTICATION_SOURCES - cannot sign in)
+#   pgadmin.passfile  empty passfile the preloaded server names so pgAdmin
+#                     does not prompt for a password the cert identity lacks
 #   client.json       the registration, tagged with the domain it was minted
+#   config_system.py  pgAdmin webserver-auth config (AUTHENTICATION_SOURCES,
+#                     trusted proxies, shared secret, header name)
 #
 # and registers the front as an OAuth client (Dynamic Client Registration)
 # with PKCE, `token_endpoint_auth_method=none` and `sender_constrain=dpop` -
@@ -74,6 +80,31 @@ if [[ ! -f "$SECRET_FILE" ]]; then
   head -c 32 /dev/urandom | base64 | tr -d '\n' > "$SECRET_FILE"
   say "generated the pgAdmin shared secret"
 fi
+
+# pgAdmin's /entrypoint.sh exits 1 on first boot unless it receives a
+# bootstrap credential (`PGADMIN_DEFAULT_EMAIL` + either
+# `PGADMIN_DEFAULT_PASSWORD` or `PGADMIN_DEFAULT_PASSWORD_FILE`). The row it
+# seeds has `auth_source = internal`, which is not in this tree's
+# `AUTHENTICATION_SOURCES` (`["webserver"]`), so the secret cannot sign
+# anyone in - it exists only to let the image boot (DESIGN §10).
+BOOTSTRAP_FILE="$OUT_DIR/bootstrap-password"
+if [[ ! -s "$BOOTSTRAP_FILE" ]]; then
+  head -c 32 /dev/urandom | base64 | tr -d '\n' > "$BOOTSTRAP_FILE"
+  say "generated the pgAdmin bootstrap password (non-signing)"
+fi
+chmod 600 "$BOOTSTRAP_FILE"
+
+# pgAdmin refuses to attempt a connection unless a password source
+# (`save_password`, `passfile`, `passexec` or `service`) is set. The console
+# identity is a client certificate and has no password, so the preloaded
+# server points `passfile` at this empty file: libpq accepts an empty
+# passfile when the server asks for no password (DESIGN §10).
+PASSFILE="$OUT_DIR/pgadmin.passfile"
+if [[ ! -f "$PASSFILE" ]]; then
+  : > "$PASSFILE"
+  say "generated the empty pgAdmin passfile (passwordless certificate identity)"
+fi
+chmod 600 "$PASSFILE"
 
 DPOP_KEY="$OUT_DIR/dpop.pem"
 # `-s` not `-f`: a previous failed run can leave a ZERO-BYTE file behind, and

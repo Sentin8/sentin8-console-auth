@@ -135,10 +135,28 @@ async fn callback(
     };
 
     let now = chrono::Utc::now().timestamp();
-    let sess = Session {
+    let mut sess = Session {
         email: email.clone(),
         expires_at: now + st.cfg.session_ttl_secs,
+        pgadmin_session: None,
     };
+    // Open the pgAdmin session now: the webserver source authenticates only
+    // through POST /authenticate/login, never from bare assertion headers.
+    // The browser User-Agent must be forwarded: pgAdmin binds the session to
+    // `sha256(peer + X-Forwarded-For + User-Agent)` (flask_paranoid), so a
+    // handshake without it invalidates every proxied replay.
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    match open_pgadmin_session(&st, &email, user_agent.as_deref()).await {
+        Ok(sid) => sess.pgadmin_session = Some(sid),
+        Err(e) => {
+            tracing::warn!(error = %e, "console-auth: pgAdmin handshake failed");
+            return (StatusCode::BAD_GATEWAY, format!("console handshake failed: {e}"))
+                .into_response();
+        }
+    }
     let value = session::encode(&st.cfg.cookie_key, &sess);
     tracing::info!(user = %email, "console-auth: signed in");
     (
@@ -177,7 +195,7 @@ async fn proxy(
     body: axum::body::Bytes,
 ) -> Response {
     let now = chrono::Utc::now().timestamp();
-    let Some(sess) = read_session(&st.cfg, &headers, now) else {
+    let Some(mut sess) = read_session(&st.cfg, &headers, now) else {
         return Redirect::to("/login").into_response();
     };
 
@@ -191,8 +209,13 @@ async fn proxy(
     for (k, v) in headers.iter() {
         // Never forward our own cookies, and never forward a client-supplied
         // identity header - the assertion below is the only one pgAdmin sees.
+        // `x-forwarded-for` / `x-real-ip` are dropped too: flask_paranoid
+        // hashes them into the session fingerprint, and the handshake has no
+        // client address, so forwarding one would invalidate every replay.
         if k.as_str().eq_ignore_ascii_case("cookie")
             || k.as_str().eq_ignore_ascii_case("host")
+            || k.as_str().eq_ignore_ascii_case("x-forwarded-for")
+            || k.as_str().eq_ignore_ascii_case("x-real-ip")
             || k.as_str().eq_ignore_ascii_case(&st.cfg.identity_header)
             || k.as_str().eq_ignore_ascii_case(&st.cfg.shared_secret_header)
         {
@@ -213,44 +236,189 @@ async fn proxy(
         out.insert(name, val);
     }
 
-    let mut req = hyper::Request::builder().method(&method).uri(&target);
+    // First attempt uses the sealed pgAdmin session, if we have one.
+    let mut resp = match send(&st, &method, &target, &out, &body, sess.pgadmin_session.as_deref())
+        .await
     {
-        let h = req.headers_mut().unwrap();
-        for (k, v) in out.iter() {
-            h.insert(k, v.clone());
-        }
-    }
-    let req = match req.body(http_body_util::Full::new(body)) {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("bad request: {e}")).into_response();
+            tracing::error!(error = %e, "console-auth: pgAdmin hop failed");
+            return (StatusCode::BAD_GATEWAY, format!("console unavailable: {e}"))
+                .into_response();
         }
     };
 
-    match st.upstream.request(req).await {
-        Ok(resp) => {
-            let status = resp.status();
-            let hdrs = resp.headers().clone();
-            let bytes = match http_body_util::BodyExt::collect(resp.into_body())
-                .await
-                .map(|c| c.to_bytes())
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    return (StatusCode::BAD_GATEWAY, format!("upstream body: {e}"))
-                        .into_response();
-                }
-            };
-            let mut r = Response::new(axum::body::Body::from(bytes));
-            *r.status_mut() = status;
-            *r.headers_mut() = hdrs;
-            r
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "console-auth: pgAdmin hop failed");
-            (StatusCode::BAD_GATEWAY, format!("console unavailable: {e}")).into_response()
+    // pgAdmin drops its session on restart or expiry: re-open once, re-seal
+    // the cookie for the browser, and replay the request exactly once.
+    if pgadmin_session_expired(&resp) {
+        let user_agent = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        match open_pgadmin_session(&st, &sess.email, user_agent.as_deref()).await {
+            Ok(sid) => {
+                sess.pgadmin_session = Some(sid);
+                resp = match send(&st, &method, &target, &out, &body, sess.pgadmin_session.as_deref())
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!(error = %e, "console-auth: pgAdmin replay failed");
+                        return (StatusCode::BAD_GATEWAY, format!("console unavailable: {e}"))
+                            .into_response();
+                    }
+                };
+
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "console-auth: pgAdmin re-handshake failed");
+            }
         }
     }
+
+    let status = resp.status();
+    let hdrs = resp.headers().clone();
+    let bytes = match http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .map(|c| c.to_bytes())
+    {
+        Ok(b) => b,
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, format!("upstream body: {e}")).into_response();
+        }
+    };
+    let mut r = Response::new(axum::body::Body::from(bytes));
+    *r.status_mut() = status;
+    // Forward every upstream header EXCEPT Set-Cookie: pgAdmin's `pga4_session`
+    // must never reach the browser. Our own sealed cookie is refreshed instead.
+    for (k, v) in hdrs.iter() {
+        if k.as_str().eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        r.headers_mut().append(k.clone(), v.clone());
+    }
+    if sess.pgadmin_session.is_some() {
+        let sealed = session::encode(&st.cfg.cookie_key, &sess);
+        if let Ok(v) = HeaderValue::from_str(&format!(
+            "{SESSION_COOKIE}={sealed}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
+            st.cfg.session_ttl_secs
+        )) {
+            r.headers_mut().append("set-cookie", v);
+        }
+    }
+    r
+}
+
+/// One proxied request against pgAdmin, with the assertion headers and (when
+/// present) the sealed pgAdmin session cookie.
+async fn send(
+    st: &Arc<AppState>,
+    method: &Method,
+    target: &str,
+    out: &HeaderMap,
+    body: &axum::body::Bytes,
+    pgadmin_session: Option<&str>,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    let mut req = hyper::Request::builder().method(method).uri(target);
+    {
+        let h = req.headers_mut().expect("fresh builder");
+        for (k, v) in out.iter() {
+            h.insert(k, v.clone());
+        }
+        if let Some(sid) = pgadmin_session {
+            if let Ok(v) = HeaderValue::from_str(&format!("pga4_session={sid}")) {
+                h.insert(axum::http::header::COOKIE, v);
+            }
+        }
+    }
+    let req = req
+        .body(http_body_util::Full::new(body.clone()))
+        .map_err(|e| format!("bad request: {e}"))?;
+    st.upstream.request(req).await.map_err(|e| e.to_string())
+}
+
+/// Open a pgAdmin session through its webserver auth source. The source only
+/// authenticates via `POST /authenticate/login`; the bare assertion headers
+/// on any other request leave it anonymous. Returns the `pga4_session` value.
+///
+/// `user_agent` must carry the browser's own User-Agent: pgAdmin's
+/// `ENHANCED_COOKIE_PROTECTION` (flask_paranoid) hashes the peer address, any
+/// `X-Forwarded-For`, and the User-Agent into a session token, and invalidates
+/// the session whenever a later request hashes differently.
+async fn open_pgadmin_session(
+    st: &Arc<AppState>,
+    email: &str,
+    user_agent: Option<&str>,
+) -> Result<String, String> {
+    let target = format!("{}/authenticate/login", st.cfg.upstream_url);
+    let body = percent_encoding::utf8_percent_encode(
+        email,
+        percent_encoding::NON_ALPHANUMERIC,
+    );
+    let form = format!("email={body}");
+    let mut req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(&target)
+        .header("content-type", "application/x-www-form-urlencoded");
+    if let Some(ua) = user_agent {
+        if let Ok(v) = HeaderValue::from_str(ua) {
+            req = req.header(axum::http::header::USER_AGENT, v);
+        }
+    }
+    {
+        let h = req.headers_mut().expect("fresh builder");
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(st.cfg.identity_header.as_bytes()),
+            HeaderValue::from_str(email),
+        ) {
+            h.insert(n, v);
+        }
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(st.cfg.shared_secret_header.as_bytes()),
+            HeaderValue::from_str(&st.cfg.shared_secret),
+        ) {
+            h.insert(n, v);
+        }
+    }
+    let req = req
+        .body(http_body_util::Full::new(bytes::Bytes::from(form)))
+        .map_err(|e| format!("handshake request: {e}"))?;
+    let resp = st
+        .upstream
+        .request(req)
+        .await
+        .map_err(|e| format!("handshake hop: {e}"))?;
+    // pgAdmin answers 200 even when it refuses the assertion, so the
+    // `pga4_session` cookie is the only reliable success signal.
+    for v in resp.headers().get_all("set-cookie").iter() {
+        if let Ok(s) = v.to_str() {
+            for part in s.split(';') {
+                if let Some(rest) = part.trim().strip_prefix("pga4_session=") {
+                    if !rest.is_empty() {
+                        return Ok(rest.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Err("pgAdmin did not issue a pga4_session - handshake rejected".to_string())
+}
+
+/// True when pgAdmin is answering as an anonymous client: a 401/403 or a
+/// redirect to its login page.
+fn pgadmin_session_expired<B>(resp: &hyper::Response<B>) -> bool {
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return true;
+    }
+    if status.is_redirection() {
+        if let Some(loc) = resp.headers().get("location") {
+            if let Ok(s) = loc.to_str() {
+                return s.contains("/login");
+            }
+        }
+    }
+    false
 }
 
 fn encode_pending(cfg: &Config, p: &PendingFlow) -> String {

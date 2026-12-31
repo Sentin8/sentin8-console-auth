@@ -12,8 +12,9 @@ Sentin8:Console:Auth is a dev-plane forward-authentication front. It exists
 so the pgAdmin console can be signed into with a platform identity while
 the fleet keeps its FAPI 2.0 posture and the console keeps no OIDC client.
 
-**It owns:** the OIDC round trip for the console, the session cookie that
-carries the result, and the proxied hop to pgAdmin.
+**It owns:** the OIDC round trip for the console, the session cookie, the
+webserver-source handshake that opens the pgAdmin session, and the
+proxied hop to pgAdmin.
 
 **It does NOT own:** identity (Sentin8:Auth is the only issuer and the only
 JWKS authority), authorization decisions (Shield, on the target services),
@@ -27,7 +28,7 @@ PostgreSQL).
 graph TD
     Op["Operator"] --> CA["sentin8-console-auth"]
     CA -->|"OIDC: PAR, token, userinfo"| Auth["Sentin8:Auth"]
-    CA -->|"HTTP + REMOTE_USER + secret"| PG["pgAdmin 4"]
+    CA -->|"POST /authenticate/login + Remote-User + secret + pga4_session"| PG["pgAdmin 4"]
     PG -->|"hostssl cert identity"| DB[("PostgreSQL")]
     Proxy["sentin8-proxy"] -->|"SNI -> auth.ops.sys.<domain>"| Auth
 ```
@@ -43,7 +44,7 @@ front itself has no hostname and is never routed.
 | Flow | `flow` | PAR, authorize redirect, callback, token, userinfo |
 | Identity | `identity` | claim extraction, allow-list, cookie payload |
 | Config | `config` | env-derived settings, secret loading |
-| pgAdmin | `console` | upstream URL, header injection, trusted-peer alignment |
+| pgAdmin | `server` (+ hop helpers) | upstream URL, header injection, session handshake, trusted-peer alignment |
 
 ## 2. Runtime Architecture
 
@@ -54,14 +55,17 @@ graph LR
         R2["GET /callback"]
         R3["ANY / -> proxy"]
         R4["GET /logout"]
-        CK["HMAC cookie"]
+        CK["HMAC cookie (email + pga4_session)"]
         FAPI["sentin8-fapiclient"]
+        HS["pgAdmin handshake"]
     end
     R1 --> FAPI
     R2 --> FAPI
+    R2 --> HS
+    HS -->|"POST /authenticate/login"| UP["pgAdmin CONSOLE_AUTH_UPSTREAM"]
     R2 --> CK
     R3 --> CK
-    R3 -->|"X-Pgadmin-Webserver-Secret"| UP["pgAdmin :5050"]
+    R3 -->|"Remote-User + secret + Cookie: pga4_session"| UP
 ```
 
 ### Request lifecycle - sign-in
@@ -91,6 +95,9 @@ sequenceDiagram
         TK-->>CA: access_token + id_token
         CA->>UI: GET userinfo (DPoP)
         UI-->>CA: email claim
+        CA->>PG: POST /authenticate/login (email + assertion headers)
+        PG-->>CA: Set-Cookie: pga4_session=<id>
+        CA->>CA: seal email + pga4_session into the HMAC cookie
         CA-->>Op: 302 / + Set-Cookie (HMAC-signed)
     else exchange fails
         TK-->>CA: 4xx
@@ -110,14 +117,22 @@ sequenceDiagram
     Op->>CA: GET / (cookie)
     CA->>CA: verify HMAC + expiry
     alt cookie valid
-        CA->>PG: forward, inject REMOTE_USER + secret
-        PG->>PG: peer in TRUSTED_PROXIES and secret matches
-        PG-->>CA: response
-        CA-->>Op: response
+        CA->>PG: forward with pga4_session + Remote-User + secret
+        PG->>PG: peer trusted, secret matches, webserver resolves user
+        alt pgAdmin session valid
+            PG-->>CA: response
+            CA-->>Op: response
+        else 401 or redirect to /login
+            CA->>PG: POST /authenticate/login (re-handshake)
+            PG-->>CA: fresh pga4_session
+            CA->>PG: replay the original request
+            PG-->>CA: response
+        end
     else missing or expired
         CA-->>Op: 302 /login
     end
 ```
+
 
 ## 3. Data Model
 
@@ -125,13 +140,18 @@ No database. The only durable state is:
 
 | Artifact | Location | Lifetime | Contents |
 |---|---|---|---|
-| Session cookie | browser | 8h | `email`, `issued_at`, HMAC |
+| Session cookie | browser | 8h | `email`, `expires_at`, `pga4_session`, HMAC |
 | DPoP key | `{state_dir}/console-auth/dpop.pem` | state | PKCS#8 private key |
 | Cookie key | `{state_dir}/console-auth/cookie.key` | state | HMAC key |
 | pgAdmin shared secret | `{state_dir}/console-auth/pgadmin.secret` | state | shared secret |
+| pgAdmin bootstrap password | `{state_dir}/console-auth/bootstrap-password` | state | first-boot image credential (not a console credential) |
 
-All three files are generated on first run, mode 0600, under the gitignored
+All files are generated on first run, mode 0600, under the gitignored
 state home (`~/.sentin8` by default). Nothing is committed.
+
+The pgAdmin session id (`pga4_session`) is never sent to the browser: it is
+sealed inside the front's HMAC cookie, and the browser cookie is signed and
+HttpOnly.
 
 ### Session state
 
@@ -151,8 +171,8 @@ stateDiagram-v2
 |---|---|---|
 | `GET /login` | none | start the flow; sets the PKCE/state cookie |
 | `GET /callback` | state cookie | exchange the code, mint the session cookie |
-| `GET /logout` | none | clear the cookie |
-| `ANY /{*path}` | session cookie | proxy to pgAdmin with the identity header |
+| `GET /logout` | none | clear the cookie (and best-effort end the pgAdmin session) |
+| `ANY /{*path}` | session cookie | proxy to pgAdmin with the identity assertion and the sealed pgAdmin session cookie |
 | `GET /health` | none | liveness |
 
 There are no domain events: this component participates in no event
@@ -163,9 +183,11 @@ family. It is a request-path front, not a service.
 ```mermaid
 flowchart LR
     T["access_token + id_token"] --> C["email claim"]
-    C --> K["HMAC session cookie"]
-    K --> H["REMOTE_USER header"]
+    C --> K["HMAC session cookie (email + pga4_session)"]
+    K --> H["Remote-User header"]
+    K --> G["Cookie: pga4_session"]
     H --> V{"pgAdmin gate"}
+    G --> V
     V -->|"peer trusted"| S{"secret match"}
     V -->|"peer untrusted"| X["rejected"]
     S -->|"match"| OK["session established"]
@@ -192,9 +214,16 @@ flowchart LR
 - **Audit.** Sentin8:Auth records the authorization and token issuance for
   the registered client, which is the audit trail that matters. The front
   logs its own failures without credentials.
-- **TLS.** The front speaks plain HTTP on loopback. The browser leg to
-  Sentin8:Auth is TLS through the ingress; the front verifies the platform
-  CA from the OS trust store.
+- **TLS.** The front speaks plain HTTP internally (browser to the loopback
+  published port, front to pgAdmin on the compose network). The browser leg
+  to Sentin8:Auth is TLS through the ingress; the front verifies the platform
+  CA from the mounted root (`CONSOLE_AUTH_CA_PEM`).
+- **Webserver session handshake.** pgAdmin's webserver source does not
+authenticate ordinary requests from headers; it authenticates only through
+`POST /authenticate/login`. The front runs that handshake with the
+operator's email once at callback, captures `pga4_session`, and seals it
+into its own cookie. Every proxied request forwards that cookie and
+replays on a `401`.
 - **Graceful drain.** The process holds no long-lived connections beyond
   in-flight requests.
 
@@ -215,6 +244,8 @@ flowchart TD
 | Sentin8:Auth unreachable | `/login` returns 502 with the upstream reason; no partial session |
 | Token exchange rejected | no cookie is minted; the OAuth error is shown |
 | pgAdmin restarted (new peer IP) | `WEBSERVER_TRUSTED_PROXIES` must cover the front's address; a stale CIDR is the one config that can silently break the hop |
+| pgAdmin session expired (`401` / redirect to `/login`) | the front re-runs the handshake and replays the request once |
+| pgAdmin cannot start (missing bootstrap credential) | `seed.sh` writes `bootstrap-password`; compose passes `PGADMIN_DEFAULT_PASSWORD_FILE` |
 | Secret rotated | both sides must be re-rendered together; `make infra-pgadmin` owns that |
 | Cookie key lost | every session is invalidated; regeneration is the recovery |
 
@@ -243,8 +274,13 @@ request.
 4. pgAdmin's peer check and shared-secret check are both configured; the
    front does not offer a mode that disables either.
 5. Loopback only: no hostname, no ingress route.
-6. No static password exists for the console, in any mode.
-7. No `unsafe` code.
+6. No static console password can sign in. The generated bootstrap password
+   exists only to satisfy pgAdmin's first-boot check; its `internal` auth
+   source is not in `AUTHENTICATION_SOURCES`.
+7. The browser never receives the pgAdmin session cookie: the front strips
+   any upstream `Set-Cookie` for `pga4_session` and keeps the id sealed in
+   its own signed cookie.
+8. No `unsafe` code.
 
 ## 9. Testing Strategy
 
@@ -265,7 +301,7 @@ which its own suite covers.
 
 ## 10. Implementation notes (verified live)
 
-Four non-obvious details were found by running it, each now pinned in code:
+Ten non-obvious details were found by running it, each now pinned in code:
 
 1. **The identity header is `Remote-User`, not `REMOTE_USER`.** pgAdmin's
    `WEBSERVER_REMOTE_USER` is looked up through Werkzeug, which normalizes a
@@ -289,10 +325,57 @@ Four non-obvious details were found by running it, each now pinned in code:
    forwards `SENTIN8_TLS_PQ_MODE`, `SENTIN8_TLS_CIPHER_PROFILE` and
    `SENTIN8_MTLS_CLIENT_AUTH` from the tree env.
 
+5. **The webserver source only authenticates through POST
+   `/authenticate/login`.** Sending the correct `Remote-User` + secret
+to any other path leaves the request anonymous (`302 /login?next=...`).
+   The front therefore performs that POST with the operator's email, keeps
+the returned `pga4_session` sealed in its own cookie, and forwards it on
+every proxied request.
+6. **The preloaded server is a per-operator row, not a shared one.** A
+   `"Shared": true` entry cannot carry a client certificate: pgAdmin's
+   `create_shared_server` strips `SENSITIVE_CONN_KEYS` (`sslcert`, `sslkey`,
+   `sslrootcert`, `passfile`) and nulls the username, so the connect handler
+   answers `"Please enter the server details to connect"`. The operator row
+   is imported with `setup.py load-servers --user <operator> --auth-source
+   webserver --replace`.
+7. **pgAdmin confines certificate paths to declared shared storage.** In
+   server mode `get_complete_file_path` joins every cert/passfile value
+   under `storage/<user>/`; a plain `/certs/...` path becomes
+   `storage/<user>/certs/...` and connection fails with `root certificate
+   file ... does not exist`. The compose env declares
+   `PGADMIN_CONFIG_SHARED_STORAGE` (`sentin8-tls` -> `/certs`, `sentin8-ca`
+   -> `/ca`, `sentin8-console` -> `/etc/pgadmin`) and the parameters use
+   `<name>:/file`.
+8. **pgAdmin prompts for a password before it will connect.** The connect
+   handler returns `428` unless `save_password`, a `passfile`, `passexec`
+   or `service` is set. A certificate identity has no password; the
+   preloaded server carries `passfile: sentin8-console:/pgadmin.passfile`,
+   an empty file `seed.sh` renders (mode 0600).
+9. **pgAdmin binds the session to the User-Agent (`flask_paranoid`).**
+   `ENHANCED_COOKIE_PROTECTION = True` installs a `before_request` that
+   stores `sha256(peer + X-Forwarded-For + User-Agent)` in the session and
+   invalidates the session (clearing cookies, `302 /browser/`) whenever a
+   later request hashes differently. The handshake POST must therefore
+   carry the browser's `User-Agent` (the proxied request forwards it, and
+   `X-Forwarded-For`/`X-Real-IP` are stripped from the proxy hop so both
+   sides hash identically). Without this the handshake returns a valid
+   `pga4_session` and every replay is immediately rejected.
+10. **`ConnectionParameters` must not carry `dbname`.** pgAdmin seeds the
+    connection string with the database the operator selected, then copies
+    every `ConnectionParameters` key over it
+    (`server_manager.create_connection_string`: `dsn_args['dbname'] =
+    database` followed by the parameter loop). A `dbname` in the parameter
+    map therefore pins every database node to that one - every database in
+    the tree showed the `sentin8` tables.
+
 Verified: `/login` -> PAR (`request_uri`) -> platform sign-in `200`; an
 anonymous request to the front redirects to `/login`; a forged identity
 without the shared secret is denied (`302` away from `/browser/`); the
-front's exact assertion is accepted (`/browser/` `200`).
+front's exact assertion is accepted once the handshake cookie is present,
+and a second request reuses the sealed pgAdmin session (200) without
+another handshake. After the preload fix, `POST /browser/server/connect`
+answers `200 {"success":1,"info":"Server connected."}` and each database
+node opens its own database.
 
 The `/login` leg also proved that the PAR mandate needs no exemption: the
 front's client is public + `sender_constrain=dpop`, and auth issued a
